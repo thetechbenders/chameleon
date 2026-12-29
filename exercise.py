@@ -1,34 +1,45 @@
 """Bounded observations of one verified simulator stack."""
 import datetime, json, re, sys, threading, time
 from pathlib import Path as P
-import requests, websocket
+import requests
 from stack import dc
 from build import ROOT, require
 
-d=P(sys.argv[1])
-port=int(sys.argv[2])
-config=json.loads((d.parent/'lock.json').read_text())
-tiers=config['tiers']
-root=f'http://127.0.0.1:{port}'
-out=d/'screens'
-out.mkdir()
+root=None
+active_job=None
+finished=False
 s=requests.Session()
 s.trust_env=False
 lock=threading.Lock()
 page=None
 
 def record(kind,**kw):
+    global finished
     with lock:
-        now=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds')
+        if finished:
+            return
+        finished=kind in ('done','failure')
+        now=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='microseconds')
         print(json.dumps(dict(time=now,kind=kind,**kw)),flush=True)
 
 def api(path,**kwargs):
     r=s.request('POST' if kwargs else 'GET',root+'/'+path,allow_redirects=False,timeout=24,**kwargs)
     r.raise_for_status()
-    return r.json().get('result',r.json())
+    payload=r.json()
+    if isinstance(payload,dict) and 'error' in payload:
+        raise CandidateError('API error on '+path+': '+str(payload['error'])[:240])
+    if not isinstance(payload,dict):
+        raise CandidateError('invalid API response on '+path)
+    return payload.get('result',payload)
 
 def stats():
-    return api('printer/objects/query?print_stats&virtual_sdcard&pause_resume')['status']
+    status=api('printer/objects/query?print_stats&virtual_sdcard&pause_resume')['status']
+    for key,field in [('print_stats','state'),('print_stats','info'),('virtual_sdcard','progress'),('pause_resume','is_paused')]:
+        if field not in (status.get(key) or {}):
+            raise CandidateError(f'missing {key}.{field}')
+    if not isinstance(status['print_stats']['info'],dict):
+        raise CandidateError('invalid print_stats.info')
+    return status
 
 def telemetry():
     api('printer/gcode/script',json={'script':'M115\nM105\nM114'})
@@ -96,7 +107,7 @@ def interrupt():
             telemetry()
             return
         time.sleep(.35)
-    raise TimeoutError('backend did not recover')
+    raise CandidateError('backend did not recover')
 
 def render(tag,fname,last):
     if not page:
@@ -111,7 +122,18 @@ def render(tag,fname,last):
             page.screenshot(path=str(out/(tag+'-'+state+'-'+str(ui[0]).replace(' ','_')+'.png')))
     return ui
 
+class CandidateError(Exception):
+    pass
+
+def pause_due(positive,cur,elapsed):
+    if positive and elapsed>60:
+        raise CandidateError('layer 2 observation deadline exceeded')
+    return cur==2 or (not positive and elapsed>4.6)
+
 def job(name,tag,pause=False,cancel=False,loss=False):
+    global active_job
+    active_job=tag
+    positive='layers' in tiers and config[d.name]['layers']
     fname='trial-'+name+'.gcode'
     require(stats()['print_stats']['state'] not in ('paused','printing'),'busy')
     raw=(ROOT/'fixtures'/(name+'.gcode')).read_bytes()
@@ -135,11 +157,13 @@ def job(name,tag,pause=False,cancel=False,loss=False):
         if st=='printing':
             active=True
         if active and st in ('complete','cancelled','error','standby'):
+            if pause and positive and not paused:
+                raise CandidateError('job ended before layer 2 pause')
             record('terminal',tag=tag,state=st,info=ps['info'])
             time.sleep(.5)
             render(tag,fname,last)
             return
-        if pause and not paused and st=='printing' and (cur==2 or elapsed>4.6):
+        if pause and not paused and st=='printing' and pause_due(positive,cur,elapsed):
             control('pause',page and cancel)
             paused=time.monotonic()
         if paused and not resumed and st=='paused' and time.monotonic()-paused>1.4:
@@ -157,7 +181,8 @@ def job(name,tag,pause=False,cancel=False,loss=False):
             interrupt()
             return
         time.sleep(.12)
-    raise TimeoutError('job timeout '+tag)
+    raise CandidateError('job timeout '+tag)
+
 def interactive():
     for args in ['CURRENT_LAYER=2','TOTAL_LAYER=4','CURRENT_LAYER=2','TOTAL_LAYER=5','TOTAL_LAYER=7 CURRENT_LAYER=3','','CURRENT_LAYER=text','TOTAL_LAYER=-2','OTHER=12','CURRENT_LAYER=2 CURRENT_LAYER=4','CURRENT_LAYER=2','CURRENT_LAYER=99','TOTAL_LAYER=0','TOTAL_LAYER=bad','TOTAL_LAYER=-5','TOTAL_LAYER=9 CURRENT_LAYER=6']:
         api('printer/gcode/script',json={'script':'SET_PRINT_STATS_INFO '+args})
@@ -165,12 +190,14 @@ def interactive():
         record('interactive',args=args,info=stats()['print_stats']['info'])
 
 def run():
+    import websocket
     require(dc(d,'port','mainsail','80')==f'127.0.0.1:{port}' and 'FIRMWARE_NAME:Marlin' in dc(d,'logs','bridge'),'guard')
     server=api('server/info')
     printer=api('printer/info')
     record('start',server={k:server.get(k) for k in ('klippy_state','klippy_connected','moonraker_version','api_version')},
            printer=printer,inventory=api('printer/objects/list'),initial=stats())
-    require(printer['state']=='ready' and printer['app'].startswith('Marlin'),'printer unavailable')
+    if printer.get('state')!='ready' or not printer.get('app','').startswith('Marlin'):
+        raise CandidateError('printer unavailable')
     ws=websocket.create_connection(root.replace('http:','ws:')+'/websocket',timeout=280,suppress_origin=True)
     ws.send(json.dumps(dict(id=1,jsonrpc='2.0',method='printer.objects.subscribe',
         params={'objects':{'print_stats':['info','state','filename'],'virtual_sdcard':['progress']}})))
@@ -201,4 +228,16 @@ def run():
     record('done')
 
 if __name__=='__main__':
-    run()
+    d=P(sys.argv[1])
+    port=int(sys.argv[2])
+    config=json.loads((d.parent/'lock.json').read_text())
+    tiers=config['tiers']
+    root=f'http://127.0.0.1:{port}'
+    out=d/'screens'
+    out.mkdir()
+    try:
+        run()
+    except (CandidateError,requests.HTTPError,requests.exceptions.JSONDecodeError,KeyError) as exc:
+        test={'loss':'L13.reconnect','cancel':'L15.lifecycle'}.get(active_job,
+              'L09.complete' if active_job else 'api.objects')
+        record('failure',test=test,tag=active_job,cause=f'{type(exc).__name__}: {exc}')
