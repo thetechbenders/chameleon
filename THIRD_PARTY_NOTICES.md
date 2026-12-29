@@ -15,3 +15,7 @@ The source selection is recorded in examples/*.toml. Public upstream license fil
 |mainsail-crew/mainsail at 770ef199f734f5543796e9e516a5cb1fcd6fed30|GNU GPL v3|Browser application 2.20.0|
 
 Image digests and runtime version responses identify the deployed artifacts. Commit mappings for those images come from the reference environment. Rust, Debian, Ubuntu, Chromium, Docker, PlatformIO and Python dependencies remain external under their own terms. Review corresponding source obligations before redistributing binaries.
+
+## Proxy configuration
+
+`templates/proxy.conf` was carried over unchanged from earlier Techbenders simulator tooling. The origin of that earlier snippet has not been established. The [Mainsail setup guide](https://github.com/mainsail-crew/docs/blob/5974fc46d8742cc2f9d8d7c9d750f353baef19ca/docs/setup/manual.md) describes similar WebSocket and API locations with different upstream names, headers and request handling. The [Mainsail image configuration](https://github.com/mainsail-crew/mainsail/blob/770ef199f734f5543796e9e516a5cb1fcd6fed30/.docker/nginx.conf) provides the include point. These are references, not proof of derivation. No third-party rights in this snippet are asserted or relicensed here.
