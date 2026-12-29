@@ -78,6 +78,10 @@ class Suite(unittest.TestCase):
     def test_injected_failure(self):
         data=self.fixture()
         for key,ok in [('baseline',True),('candidate',False)]:
+            role=data['results'][key]
+            role['status']=classify(ok)
+            for test in role['tests'].values():
+                test.update(status='PASS',observed='PASS')
             data['results'][key]['tests']['firmware']=dict(status=classify(ok),observed=classify(ok))
         save(self.d/'results.json',data)
         render(self.d)
