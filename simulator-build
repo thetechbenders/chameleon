@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Optional source route for maintainers who do not already have a simulator.
+set -euo pipefail
+export CHAMELEON_DEPS="$(realpath -m "${CHAMELEON_DEPS:-.deps}")"
+export PLATFORMIO_CORE_DIR="$CHAMELEON_DEPS/platformio"
+python3 - "$1" <<'PY'
+from build import *
+import sys
+c=config(P(sys.argv[1]))
+for key in SOURCES:
+    folder=DEPS/'source'/key
+    folder.mkdir(parents=True)
+    cmd('tar','xzf',archive(c[key]),'--strip-components=1','-C',folder)
+PY
+cd "$CHAMELEON_DEPS/source/Marlin"
+cp ../Configurations/config/examples/Simulator/Configuration*.h Marlin/
+buildroot/bin/opt_enable SERIAL_PORT_2 EMERGENCY_PARSER ADVANCED_OK AUTO_REPORT_POSITION AUTO_REPORT_REAL_POSITION REPORT_FAN_CHANGE M114_REALTIME M115_GEOMETRY_REPORT CANCEL_OBJECTS SET_PROGRESS_MANUALLY
+buildroot/bin/opt_set BUFSIZE 8
+pio run -e simulator_linux_release -j 2
+diff -qr ../MarlinSimUI/src .pio/libdeps/simulator_linux_release/MarlinSimUI/src
+cp -n .pio/build/simulator_linux_release/MarlinSimulator "$CHAMELEON_DEPS/"
+sha256sum "$CHAMELEON_DEPS/MarlinSimulator"

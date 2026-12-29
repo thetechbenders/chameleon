@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Sequential simulator qualification."""
+import argparse, datetime, importlib.metadata, json, platform, secrets, shutil, sys
+from build import ROOT,DEPS,config,archive,roles,SOURCES,require,docker,sha,save,cmd,compile_bridge
+from stack import deploy,logs,stop,project
+from assess import empty,assess,BAD
+from report import render
+from pathlib import Path as P
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def check(c):
+    require(platform.machine()=='x86_64' and sys.version_info>=(3,12),'Linux x86_64, Python 3.12+ required')
+    require(shutil.disk_usage('.').free>5*1024**3,'need 5 GiB free disk')
+    avail=int(P('/proc/meminfo').read_text().split('MemAvailable:')[1].split()[0])
+    require(avail>3*1024**2,'need 3 GiB available RAM')
+    require(sha(DEPS/'MarlinSimulator')==c['simulator_sha256'],'supply matching MarlinSimulator in CHAMELEON_DEPS')
+    require(docker('image','inspect',c['runtime'],'--format','{{.Id}}')==c['runtime_id'],'simulator runtime digest mismatch')
+    versions=dict(python=platform.python_version(),docker=docker('version','--format','{{.Server.Version}}'),
+                  compose=docker('compose','version','--short'))
+    for package in ['requests','websocket-client','playwright']:
+        try:
+            versions[package]=importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package]='absent'
+    return versions
+
+def collect(d,out):
+    out.mkdir(exist_ok=True)
+    for name in ('build.log','build.json','images.json','trial','bridge.log','moonraker.log','compose.yaml','B.conf'):
+        path=d/name
+        if path.exists():
+            shutil.copy(path,out)
+    if (d/'screens').exists():
+        shutil.copytree(d/'screens',out/'screens',dirs_exist_ok=True)
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',choices=['check','prepare','test','compare','report','stop'])
+    parser.add_argument('--config',type=P,default=P('examples/layer-comparison.toml'))
+    parser.add_argument('--run',type=P)
+    args=parser.parse_args()
+    if args.action in ('report','stop'):
+        require(args.run,'provide --run')
+        run=args.run.resolve()
+        if args.action=='report':
+            render(run if (run/'results.json').exists() else run/'evidence')
+        else:
+            project(run.name+'-baseline')
+            for role in ('baseline','candidate'):
+                if (run/role/'compose.sha').exists():
+                    stop(run/role)
+        return 0
+    if args.run:
+        require(args.action in ('test','compare'),'unexpected --run')
+        run=args.run.resolve()
+        c=json.loads((run/'lock.json').read_text())
+        cfg=run/'config.toml'
+        require(sha(cfg)==(run/'config.sha').read_text() and sha(run/'lock.json')==(run/'lock.sha').read_text(),'modified prepared inputs')
+        require(not (run/'started').exists(),'used run, prepare a fresh one')
+    else:
+        cfg=args.config
+        c=config(cfg)
+        run=(P(c['output'])/('cr'+c['project']+'-'+secrets.token_hex(8))).resolve()
+    if args.action in ('test','compare'):
+        require(('candidate' in c)==(args.action=='compare'),'test takes one target, compare takes two')
+    if args.action=='check':
+        print(check(c))
+        return 0
+    if not args.run:
+        run.mkdir(parents=True)
+        shutil.copy(cfg,run/'config.toml')
+        save(run/'lock.json',c)
+        (run/'config.sha').write_text(sha(cfg))
+        (run/'lock.sha').write_text(sha(run/'lock.json'))
+    print('Run',run,flush=True)
+    out=run/'evidence'
+    out.mkdir(exist_ok=True)
+    for name in ('config.toml','lock.json'):
+        shutil.copy(run/name,out)
+    result=dict(run=run.name,time=now(),config=c,config_sha256=sha(cfg),results={})
+    try:
+        result['versions']=check(c)
+        for key in SOURCES+roles(c):
+            archive(c[key])
+    except Exception as e:
+        for role in roles(c):
+            result['results'][role]=dict(tests=empty(),status='BLOCKED',error=str(e))
+        save(out/'results.json',result)
+        render(out)
+        return 2
+    if args.action!='prepare':
+        (run/'started').touch(exist_ok=False)
+    rc=0
+    for role in roles(c):
+        d=run/role
+        item=result['results'][role]=dict(tests=empty(),started=now())
+        try:
+            if not args.run:
+                compile_bridge(c,role,d)
+            meta=item['build']=json.loads((d/'build.json').read_text())
+            require(meta['rev']==c[role]['rev'] and meta['source']==c[role]['sha256'] and
+                    meta['binary']==sha(d/'out/bridge') and meta['test_log']==sha(d/'build.log'),'wrong build association')
+            if args.action=='prepare':
+                item['status']='NOT_RUN'
+                continue
+            try:
+                port=deploy(c,d,meta)
+                item['images']=json.loads((d/'images.json').read_text())
+                with (d/'trial').open('w') as log:
+                    cmd(sys.executable,ROOT/'exercise.py',d,str(port),timeout=420,log=log)
+            finally:
+                if (d/'compose.sha').exists():
+                    try:
+                        logs(d)
+                    finally:
+                        stop(d)
+            item['tests']=assess(c,role,d)
+            failures=[k for k,x in item['tests'].items() if x['status'] in BAD]
+            print(role,'unexpected',failures,flush=True)
+            item['status']='FAIL' if failures else 'PASS'
+            if failures:
+                rc=max(rc,1)
+        except Exception as e:
+            item.update(status='INFRASTRUCTURE_ERROR',error=str(e).replace(str(run),'<run>'))
+            print(role,item['error'],file=sys.stderr)
+            rc=2
+        finally:
+            item['ended']=now()
+            collect(d,out/role)
+    save(out/'results.json',result)
+    render(out)
+    return rc
+
+if __name__=='__main__':
+    try:
+        sys.exit(main())
+    except Exception as e:
+        sys.exit('chameleon: '+str(e))

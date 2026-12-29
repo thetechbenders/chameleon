@@ -1,0 +1,6 @@
+FROM ubuntu@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth libsdl2-2.0-0 libsdl2-net-2.0-0 libgl1 libgl1-mesa-dri libglx-mesa0 && rm -rf /var/lib/apt/lists/*
+USER 1000
+ENV HOME=/tmp LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1
+WORKDIR /tmp
+ENTRYPOINT ["xvfb-run","-a","-s","-screen 0 1280x800x24 -nolisten tcp","/opt/MarlinSimulator","--serial-port","8099","--no-audio"]

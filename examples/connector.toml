@@ -1,0 +1,35 @@
+project = "marlin"
+output = "runs"
+port = 18112
+subnet = 112
+jobs = 2
+memory_mb = 512
+cpu = 0.65
+tiers = ["core","browser"]
+rust = "rust@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de"
+moonraker = "mkuf/moonraker@sha256:69a295a329e9a38beb84de699b393cc46e881f94ce13645de2e5aa93988893a4"
+mainsail = "ghcr.io/mainsail-crew/mainsail@sha256:aadc3e85e157f0b8b1e2c48693074f610d40a1bddb745e963d6ae66b93905575"
+runtime = "chameleon-runtime:01"
+runtime_id = "sha256:ee1d9b446d32580f71207db00a262ef73900e3eaf7bf6244f63f9526090592b0"
+simulator_sha256 = "712328f671cfe197f09a74a99c709bc71dc1fdc64c63b08ad0918a855892e00a"
+
+[Marlin]
+repo = "MarlinFirmware/Marlin"
+rev = "1fb3cb5b18ab02550392624f5c3bd3ba59d2a5e5"
+sha256 = "9e412e2d174a8393b4ed754e49bf41b21391961472b83066fad724cd59ee7939"
+
+[Configurations]
+repo = "MarlinFirmware/Configurations"
+rev = "8fdf5b4fb68aeb414f2364a67f21840c45419564"
+sha256 = "1dfe539729629189b9c39c6875133679232915111ec84c1f35f0d8f51c17fdc0"
+
+[MarlinSimUI]
+repo = "MarlinFirmware/MarlinSimUI"
+rev = "bea336ed2e7f60d80d67f8d6951c4f03ad40ba76"
+sha256 = "ba437b6ed3bec6b6a26a0104c3f1394ee83806efd69917dd8974c5eb05aaf954"
+
+[baseline]
+repo = "MarlinFirmware/serial2moon"
+rev = "496316057eec16d78dc705e03ced0ab34d9c7b42"
+sha256 = "f1f3cd7ffa95a52c571e1b001e257c6bb77dc00b72454fb165494e311f772cab"
+layers = false

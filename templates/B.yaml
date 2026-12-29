@@ -1,0 +1,80 @@
+name: c03b
+x-base: &base
+  restart: "no"
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: {max-size: "3m", max-file: "2"}
+  pids_limit: 160
+  mem_limit: 512m
+  cpus: 0.65
+services:
+  simulator:
+    <<: *base
+    image: chameleon-runtime:01
+    pull_policy: never
+    init: true
+    mem_limit: 1400m
+    cpus: 1.35
+    cap_drop: [ALL]
+    volumes:
+      - ./MarlinSimulator:/opt/MarlinSimulator:ro
+  moonraker:
+    <<: *base
+    image: mkuf/moonraker@sha256:69a295a329e9a38beb84de699b393cc46e881f94ce13645de2e5aa93988893a4
+    hostname: chameleon
+    cap_drop: [ALL]
+    volumes:
+      - run:/opt/printer_data/run
+      - config:/opt/printer_data/config
+      - gcodes:/opt/printer_data/gcodes
+      - logs:/opt/printer_data/logs
+      - database:/opt/printer_data/database
+      - ./B.conf:/opt/printer_data/config/moonraker.conf:ro
+      - ./example:/opt/serial2moon/config/serial2moon.conf.example:ro
+      - ./example:/opt/serial2moon/docs/README.md:ro
+  bridge:
+    <<: *base
+    image: c03-b:local
+    user: "1000:1000"
+    hostname: chameleon
+    cap_drop: [ALL]
+    depends_on: [moonraker, simulator]
+    environment:
+      S2M_TRANSPORT: tcp
+      S2M_PAUSE_RETRACT: "0"
+      S2M_PAUSE_LIFT: "0"
+      S2M_TCP_ADDR: simulator:8099
+      S2M_UDS: /opt/printer_data/run/klippy.sock
+      S2M_GCODE_DIR: /opt/printer_data/gcodes
+      S2M_LOG_DIR: /opt/printer_data/logs
+      RUST_LOG: info,serial2moon=debug
+    volumes:
+      - run:/opt/printer_data/run
+      - config:/opt/printer_data/config
+      - gcodes:/opt/printer_data/gcodes
+      - logs:/opt/printer_data/logs
+  mainsail:
+    <<: *base
+    image: ghcr.io/mainsail-crew/mainsail@sha256:aadc3e85e157f0b8b1e2c48693074f610d40a1bddb745e963d6ae66b93905575
+    depends_on: [moonraker]
+    volumes:
+      - ./proxy.conf:/etc/nginx/extra-conf.d/moonraker.conf:ro
+    networks:
+      default: {ipv4_address: 172.29.95.12}
+      web: {}
+    ports: ["127.0.0.1:18095:80"]
+networks:
+  default:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.95.0/28}]
+  web:
+    ipam:
+      config: [{subnet: 172.29.95.16/28}]
+volumes:
+  run:
+  config:
+  gcodes:
+  logs:
+  database:
