@@ -105,6 +105,7 @@ def assess(c,role,d):
         terminal=events('terminal',t)
         phases=states(t)
         return (phases in (['printing','complete'], ['printing','paused','printing','complete'])
+                and events('http',t)[-1].get('progress')==1
                 and len(terminal)==1 and terminal[0].get('state')=='complete'
                 and not {'error','cancelled'}.intersection(ws_states(t)))
     incomplete=[t for t in required if not completed(t)]

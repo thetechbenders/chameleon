@@ -161,6 +161,18 @@ class Oracle(unittest.TestCase):
             self.s.get(tag,'http')[0]['stats']['info']=info(4,4)
             self.fails(key)
 
+    def test_core_premature_completion(self):
+        trace=Session(False)
+        profile=dict(expected=False,tiers=['core','browser'])
+        self.assertEqual(trace.score(**profile)['L09.complete']['status'],'PASS')
+        trace.get('repeat','http')[-1]['progress']=0.308
+        self.assertEqual(trace.score(**profile)['L09.complete']['status'],'FAIL')
+
+    def test_plain_premature_completion(self):
+        self.assertEqual(self.s.score()['L09.complete']['status'],'PASS')
+        self.s.get('plain','http')[-1]['progress']=0.3
+        self.fails('L09.complete')
+
     def test_failed_completions(self):
         for tag in 'first next plain invalid repeat next2 plain2'.split():
             for state in ('error','cancelled','printing'):
