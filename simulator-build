@@ -3,6 +3,11 @@
 set -euo pipefail
 export CHAMELEON_DEPS="$(realpath -m "${CHAMELEON_DEPS:-.deps}")"
 export PLATFORMIO_CORE_DIR="$CHAMELEON_DEPS/platformio"
+dest="$CHAMELEON_DEPS/MarlinSimulator"
+if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "Simulator destination exists. Choose a fresh CHAMELEON_DEPS." >&2
+    exit 1
+fi
 python3 - "$1" <<'PY'
 from build import *
 import sys
@@ -18,5 +23,8 @@ buildroot/bin/opt_enable SERIAL_PORT_2 EMERGENCY_PARSER ADVANCED_OK AUTO_REPORT_
 buildroot/bin/opt_set BUFSIZE 8
 pio run -e simulator_linux_release -j 2
 diff -qr ../MarlinSimUI/src .pio/libdeps/simulator_linux_release/MarlinSimUI/src
-cp -n .pio/build/simulator_linux_release/MarlinSimulator "$CHAMELEON_DEPS/"
-sha256sum "$CHAMELEON_DEPS/MarlinSimulator"
+built=.pio/build/simulator_linux_release/MarlinSimulator
+test -x "$built"
+# Both paths are in the same dependency tree. Link creation refuses races.
+ln -T "$built" "$dest"
+sha256sum "$dest"

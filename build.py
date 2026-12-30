@@ -1,4 +1,5 @@
 """Immutable source selection and private, empty Cargo targets."""
+import secrets, tempfile, threading
 import hashlib, json, os, re, shutil, subprocess, tarfile, tomllib
 from pathlib import Path as P
 
@@ -21,11 +22,28 @@ def save(path, obj):
     path.write_text(json.dumps(obj, indent=2, sort_keys=True)+'\n')
 
 def cmd(*args, timeout=60, log=None):
-    result = subprocess.run(args, stdout=log or subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, timeout=timeout)
-    if result.returncode:
-        raise RuntimeError(str(args[0])+' failed: '+(result.stdout or log.name)[-800:])
-    return (result.stdout or '').strip()
+    # Place the deadline on the privileged side too. Never enter Popen's
+    # context manager here: its unconditional wait defeats a denied kill.
+    elevated=args[:2]==('sudo','-n')
+    command=(*args[:2],'timeout','-k','2',str(timeout),*args[2:]) if elevated else args
+    proc=subprocess.Popen(command,stdout=log or subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    try:
+        output,_=proc.communicate(timeout=timeout+(3 if elevated else 0))
+    except BaseException:
+        try:
+            proc.kill()
+            proc.wait(timeout=1)
+        except (PermissionError,subprocess.TimeoutExpired):
+            threading.Thread(target=proc.wait,daemon=True).start()
+        if proc.stdout:
+            proc.stdout.close()
+        raise
+    if elevated and proc.returncode in (124,137):
+        raise subprocess.TimeoutExpired(args,timeout)
+    if proc.returncode:
+        detail=output or (log.name if log else 'no diagnostic output')
+        raise RuntimeError(f'{args[0]} exited {proc.returncode}: {detail[-800:]}')
+    return (output or '').strip()
 
 def docker(*args, **kwargs):
     return cmd(*DOCKER,*args,**kwargs)
@@ -74,11 +92,61 @@ def roles(c):
 def archive(item):
     DEPS.mkdir(exist_ok=True)
     f=DEPS/(item['rev']+'.tgz')
-    if not f.exists():
-        url='https://codeload.github.com/{repo}/tar.gz/{rev}'.format(**item)
-        cmd('curl','-fsSL','--retry','2',url,'-o',f,timeout=180)
-    require(sha(f)==item['sha256'],'archive mismatch '+f.name)
+    if f.exists():
+        require(sha(f)==item['sha256'],f'bad cache entry {f.name}: verify the pin and quarantine this file before retrying')
+        return f
+    url='https://codeload.github.com/{repo}/tar.gz/{rev}'.format(**item)
+    with tempfile.TemporaryDirectory(dir=DEPS) as tmp:
+        staged=P(tmp)/'download'
+        cmd('curl','-fsSL','--retry','2',url,'-o',staged,timeout=180)
+        require(sha(staged)==item['sha256'],'archive mismatch '+f.name)
+        staged.replace(f)
     return f
+
+def build_name(d):
+    name='cr-build-'+d.parent.name+'-'+d.name
+    require(re.fullmatch(r'cr-build-cr[a-z][a-z0-9]{0,11}-[a-f0-9]{16}-(baseline|candidate)',name),'invalid build name')
+    return name
+
+def stop_build(d):
+    name=build_name(d)
+    cid=docker('container','ls','-aq','--no-trunc','--filter',f'name=^/{name}$')
+    if not cid:
+        return
+    require(re.fullmatch(HASH,cid),'ambiguous build identity')
+    record=d/'builder.json'
+    require(record.is_file(),'missing build ownership record')
+    owner=json.loads(record.read_text())
+    require(owner.get('name')==name and re.fullmatch('[0-9a-f]{32}',owner.get('token','')),'invalid build ownership record')
+    labels=json.loads(docker('container','inspect',cid,'--format','{{json .Config.Labels}}'))
+    require(labels and labels.get('cr.build')==owner['token'],'build ownership mismatch')
+    docker('container','stop','-t','5',cid,timeout=15)
+    require(not docker('container','ls','-aq','--filter','id='+cid),'build container remains')
+
+def run_build(d,arguments,log):
+    name=build_name(d)
+    token=secrets.token_hex(16)
+    save(d/'builder.json',dict(name=name,token=token))
+    try:
+        docker('run','--rm','--name',name,'--label','cr.build='+token,*arguments,timeout=900,log=log)
+    except BaseException as exc:
+        try:
+            stop_build(d)
+        except Exception as secondary:
+            exc.add_note(f'build cleanup: {secondary}')
+        raise
+
+def prepare_images(c):
+    base=(ROOT/'templates/Dockerfile').read_text().split()[1]
+    for ref in [c['rust'],base,c['moonraker'],c['mainsail']]:
+        try:
+            docker('image','inspect',ref,'--format','{{.Id}}')
+        except RuntimeError:
+            try:
+                docker('pull',ref,timeout=600)
+                docker('image','inspect',ref,'--format','{{.Id}}')
+            except (RuntimeError,subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(f'cannot acquire pinned image {ref}: {exc}') from exc
 
 def compile_bridge(c,role,d):
     d.mkdir()
@@ -94,18 +162,12 @@ def compile_bridge(c,role,d):
             shutil.copytree(DEPS/'registry'/k,cache/'registry'/k)
     out=d/'out'
     out.mkdir()
-    name='cr-build-'+d.parent.name+'-'+role
     with (d/'build.log').open('w') as log:
-        try:
-            docker('run','--rm','--name',name,'--cpus',str(c['jobs']),'--memory','4g',
+        run_build(d,['--cpus',str(c['jobs']),'--memory','4g',
                    '--user',f'{os.getuid()}:{os.getgid()}','-e','CARGO_HOME=/cargo',
                    '-e','CARGO_TARGET_DIR=/cargo/target','-e','CARGO_BUILD_JOBS='+str(c['jobs']),
                    '-v',f'{src}:/src:ro','-v',f'{cache}:/cargo','-v',f'{out}:/out','-w','/src',
-                   c['rust'],'bash','-ec','rustc -V; cargo -V; cargo test --locked; cargo build --locked; cp /cargo/target/debug/serial2moon /out/bridge',
-                   timeout=900,log=log)
-        except subprocess.TimeoutExpired:
-            docker('stop',name)
-            raise
+                   c['rust'],'bash','-ec','rustc -V; cargo -V; cargo test --locked; cargo build --locked; cp /cargo/target/debug/serial2moon /out/bridge'],log)
     counts=re.findall(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored', (d/'build.log').read_text())
     require(counts and sum(int(i[0]) for i in counts)>0,'missing automated tests')
     shutil.copy(ROOT/'templates/Dockerfile',out)

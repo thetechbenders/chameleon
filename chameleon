@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Sequential simulator qualification."""
+import os, signal
 import argparse, datetime, importlib.metadata, json, platform, secrets, shutil, sys
 from build import ROOT,DEPS,config,archive,roles,SOURCES,require,docker,sha,save,cmd,compile_bridge
+from build import stop_build, prepare_images
 from stack import deploy,logs,stop,project
 from assess import empty,assess,BAD
-from report import render
+from report import render, disposition, exit_code
 from pathlib import Path as P
 
 def now():
@@ -15,16 +17,76 @@ def check(c):
     require(shutil.disk_usage('.').free>5*1024**3,'need 5 GiB free disk')
     avail=int(P('/proc/meminfo').read_text().split('MemAvailable:')[1].split()[0])
     require(avail>3*1024**2,'need 3 GiB available RAM')
-    require(sha(DEPS/'MarlinSimulator')==c['simulator_sha256'],'supply matching MarlinSimulator in CHAMELEON_DEPS')
-    require(docker('image','inspect',c['runtime'],'--format','{{.Id}}')==c['runtime_id'],'simulator runtime digest mismatch')
-    versions=dict(python=platform.python_version(),docker=docker('version','--format','{{.Server.Version}}'),
-                  compose=docker('compose','version','--short'))
-    for package in ['requests','websocket-client','playwright']:
+    versions=dict(python=platform.python_version())
+    packages={'requests':'requests','websocket-client':'websocket'}
+    if 'browser' in c['tiers']:
+        packages['playwright']='playwright.sync_api'
+    for package,module in packages.items():
         try:
             versions[package]=importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            versions[package]='absent'
+            importlib.import_module(module)
+        except ImportError as exc:
+            raise ValueError(f'missing {package}: install requirements.txt in the active environment') from exc
+    if 'browser' in c['tiers']:
+        browser_check()
+    simulator=DEPS/'MarlinSimulator'
+    require(simulator.is_file() and os.access(simulator,os.X_OK),
+            'missing executable MarlinSimulator in CHAMELEON_DEPS: follow README simulator-build instructions')
+    require(sha(DEPS/'MarlinSimulator')==c['simulator_sha256'],'supply matching MarlinSimulator in CHAMELEON_DEPS')
+    try:
+        versions.update(docker=docker('version','--format','{{.Server.Version}}'),
+                        compose=docker('compose','version','--short'))
+        runtime=docker('image','inspect',c['runtime'],'--format','{{.Id}}')
+    except (OSError,RuntimeError) as exc:
+        raise ValueError(f"verify Docker, Compose and local simulator runtime {c['runtime']}: {exc}") from exc
+    require(runtime==c['runtime_id'],'simulator runtime digest mismatch')
     return versions
+
+def browser_check():
+    try:
+        cmd(sys.executable,'-c','from playwright.sync_api import sync_playwright; '
+            'p=sync_playwright().start(); b=p.chromium.launch(); b.close(); p.stop()',timeout=30)
+    except Exception as exc:
+        raise ValueError('Chromium unavailable: run python -m playwright install chromium and check browser libraries') from exc
+
+def exercise(c,role,d,meta,item):
+    secondary=[]
+    problem=None
+    try:
+        port=deploy(c,d,meta)
+        item['images']=json.loads((d/'images.json').read_text())
+        with (d/'trial').open('w') as log:
+            cmd(sys.executable,ROOT/'exercise.py',d,str(port),timeout=420,log=log)
+    except Exception as exc:
+        problem=exc
+    finally:
+        if (d/'compose.sha').exists():
+            for action in (logs,stop):
+                try:
+                    action(d)
+                except Exception as exc:
+                    secondary.append(str(exc))
+    if secondary:
+        item['secondary_errors']=secondary
+    if (d/'trial').is_file():
+        try:
+            item['tests']=assess(c,role,d)
+            last=json.loads((d/'trial').read_text().splitlines()[-1])
+            if last['kind']=='failure':
+                item['error']=last['cause']
+        except Exception as exc:
+            if problem is None:
+                problem=exc
+            else:
+                item.setdefault('secondary_errors',[]).append(str(exc))
+    if problem:
+        raise problem
+    if secondary:
+        if 'error' in item:
+            item['status']='INFRASTRUCTURE_ERROR'
+            return
+        raise RuntimeError('post-exercise cleanup or logs failed: '+' | '.join(secondary))
+    item['status']=disposition(item['tests'])
 
 def collect(d,out):
     out.mkdir(exist_ok=True)
@@ -45,10 +107,13 @@ def main():
         require(args.run,'provide --run')
         run=args.run.resolve()
         if args.action=='report':
-            render(run if (run/'results.json').exists() else run/'evidence')
+            output=run if (run/'results.json').exists() else run/'evidence'
+            require((output/'SHA256SUMS').is_file(),'no evidence manifest')
+            render(output)
         else:
             project(run.name+'-baseline')
             for role in ('baseline','candidate'):
+                stop_build(run/role)
                 if (run/role/'compose.sha').exists():
                     stop(run/role)
         return 0
@@ -66,7 +131,11 @@ def main():
     if args.action in ('test','compare'):
         require(('candidate' in c)==(args.action=='compare'),'test takes one target, compare takes two')
     if args.action=='check':
-        print(check(c))
+        try:
+            print(check(c))
+        except Exception as exc:
+            print(f'BLOCKED: {exc}',file=sys.stderr)
+            return 2
         return 0
     if not args.run:
         run.mkdir(parents=True)
@@ -75,16 +144,18 @@ def main():
         (run/'config.sha').write_text(sha(cfg))
         (run/'lock.sha').write_text(sha(run/'lock.json'))
     print('Run',run,flush=True)
-    out=run/'evidence'
+    out=run/('preparation' if args.action=='prepare' else 'evidence')
     out.mkdir(exist_ok=True)
     for name in ('config.toml','lock.json'):
         shutil.copy(run/name,out)
     result=dict(run=run.name,time=now(),config=c,config_sha256=sha(cfg),results={})
     try:
         result['versions']=check(c)
+        prepare_images(c)
         for key in SOURCES+roles(c):
             archive(c[key])
     except Exception as e:
+        print(f"BLOCKED: {e}",file=sys.stderr)
         for role in roles(c):
             result['results'][role]=dict(tests=empty(),status='BLOCKED',error=str(e))
         save(out/'results.json',result)
@@ -105,24 +176,12 @@ def main():
             if args.action=='prepare':
                 item['status']='NOT_RUN'
                 continue
-            try:
-                port=deploy(c,d,meta)
-                item['images']=json.loads((d/'images.json').read_text())
-                with (d/'trial').open('w') as log:
-                    cmd(sys.executable,ROOT/'exercise.py',d,str(port),timeout=420,log=log)
-            finally:
-                if (d/'compose.sha').exists():
-                    try:
-                        logs(d)
-                    finally:
-                        stop(d)
-            item['tests']=assess(c,role,d)
-            failures=[k for k,x in item['tests'].items() if x['status'] in BAD]
-            print(role,'unexpected',failures,flush=True)
-            item['status']='FAIL' if failures else 'PASS'
-            if failures:
-                rc=max(rc,1)
+            exercise(c,role,d,meta,item)
+            print(role,item['status'],[k for k,x in item['tests'].items() if x['status'] in BAD],flush=True)
+            rc=max(rc,exit_code(item['status']))
         except Exception as e:
+            if getattr(e,'__notes__',None):
+                item['secondary_errors']=e.__notes__
             item.update(status='INFRASTRUCTURE_ERROR',error=str(e).replace(str(run),'<run>'))
             print(role,item['error'],file=sys.stderr)
             rc=2
@@ -133,7 +192,11 @@ def main():
     render(out)
     return rc
 
+def interrupted(signum,frame):
+    raise KeyboardInterrupt('termination requested')
+
 if __name__=='__main__':
+    signal.signal(signal.SIGTERM,interrupted)
     try:
         sys.exit(main())
     except Exception as e:

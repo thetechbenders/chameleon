@@ -1,7 +1,6 @@
 """Run-local Compose definitions. Never down a caller-supplied project."""
 import json, socket, time, secrets, re
 from build import ROOT,DEPS,docker,require,sha,save
-import requests
 
 def project(name):
     require(re.fullmatch(r'cr[a-z][a-z0-9]{0,11}-[a-f0-9]{16}-(baseline|candidate)',name),'invalid project name')
@@ -29,6 +28,7 @@ def stop(d):
     require(all(owned(x,name,token) for x in items),'ownership mismatch')
     if items:
         dc(d,'down','--volumes','--timeout','8')
+        require(not list(resources(name)),'incomplete teardown for '+name)
 
 def deploy(c,d,meta):
     n=int(d.name=='candidate')
@@ -57,7 +57,7 @@ def deploy(c,d,meta):
     import shutil
     shutil.copy(DEPS/'MarlinSimulator',d)
     require(sha(d/'MarlinSimulator')==c['simulator_sha256'],'wrong simulator')
-    dc(d,'up','-d',timeout=150)
+    dc(d,'up','-d','--pull','never',timeout=150)
     require(dc(d,'port','mainsail','80')==f'127.0.0.1:{port}','unexpected binding')
     images={}
     for service in ('simulator','bridge','mainsail','moonraker'):
@@ -72,6 +72,7 @@ def deploy(c,d,meta):
             require(docker('exec',cid,'sha256sum','/usr/local/bin/serial2moon').split()[0]==meta['binary'],'binary mismatch')
     require(images['simulator']==c['runtime_id'],'runtime mismatch')
     save(d/'images.json',images)
+    import requests
     s=requests.Session()
     s.trust_env=False
     for _ in range(55):
