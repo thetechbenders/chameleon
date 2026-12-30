@@ -1,6 +1,6 @@
 # Chameleon
 
-Chameleon is a development-stage firmware-in-the-loop regression toolkit for 3D printer ecosystems. It runs actual firmware against simulated hardware and compares the behavior of two pinned revisions through the same application interfaces.
+Chameleon is an open-source firmware-in-the-loop regression toolkit for 3D printer ecosystems. It runs actual firmware against simulated hardware and compares the behavior of two pinned revisions through the same application interfaces.
 
 The current stack connects **Marlin Native Simulator → serial2moon → Moonraker → Mainsail**. It checks whether a change works from the serial protocol through the browser. For example, a bridge can acknowledge a layer command while the dashboard still shows zero layers.
 
@@ -19,12 +19,13 @@ GitHub Actions runs this tier on Ubuntu with Python 3.14. Installation requires 
 
 ## Example — layer metadata
 
-[The comparison profile](examples/layer-comparison.toml) exercises Mauricio Pessoa's [serial2moon implementation in PR #8](https://github.com/Lukas-Heiligenbrunner/serial2moon/pull/8). The historical results below apply to these exact commits.
+Chameleon independently tested Mauricio Pessoa's layer metadata implementation for serial2moon with the [comparison profile](examples/layer-comparison.toml). The upstream PR merged on December 30, 2026, as [`8dc9f69`](https://github.com/Lukas-Heiligenbrunner/serial2moon/commit/8dc9f69e18f577e8d2410b2c11c13038d10c23bf). The historical results apply to the exact revisions in the table. [serial2moon PR #8](https://github.com/Lukas-Heiligenbrunner/serial2moon/pull/8)
 
-|Target|Commit|Integration observations|
-|---|---|---|
-|Lukas-Heiligenbrunner/serial2moon|53a9ce7f9c98b2431665ef55127e484c98638881|16 passed, 12 expected layer failures|
-|Mauker1/serial2moon|1260f2e122fa25d298a866cd64dbacc712fa8cce|28 passed|
+|Target|Commit|Passed|Expected failures|Not selected|
+|---|---|---:|---:|---:|
+|Historical upstream baseline|`53a9ce7f9c98b2431665ef55127e484c98638881`|16|12|0|
+|Layer metadata candidate|`1260f2e122fa25d298a866cd64dbacc712fa8cce`|28|0|0|
+|Marlin connector|`496316057eec16d78dc705e03ced0ab34d9c7b42`|11|0|17|
 
 The control left layer fields null. The candidate published layers 1 through 4 over HTTP and WebSocket and displayed them in Mainsail. Pause held 2 of 4. A later two-layer job showed its own count. Start, progress, pause, resume, cancellation and completion continued to work. The test used actual Marlin firmware in its native simulator. No physical printer was tested.
 
@@ -32,24 +33,27 @@ Use a copy of that example with the local simulator pins described below. The [c
 
 ## Qualification boundaries
 
-The reference environment was Linux x86_64. A fresh workspace on the same host reproduced the results using existing pinned simulator and container artifacts. Independent clean-host reproduction and cross-platform operation remain unqualified. The optional rebuild helper did not produce the reference executable. Browser selectors depend on the selected Mainsail version and layout. Only run reviewed sources in trusted directories. The runner provides no sandbox for hostile upstream code. Simulation cannot establish physical printer safety or production readiness.
+The historical comparison and connector profile ran on Ubuntu 26.04 x86_64 and were independently reproduced from a fresh Ubuntu 24.04.5 x86_64 KVM guest on a separate physical host. The guest used Python 3.12.3 and GCC 13.3.0, acquired its dependencies from public sources, and built a fresh native Marlin simulator and runtime image. Reproduction succeeded after installing Buildx and allowing the required public dependency download endpoints. Toolchain differences can change the simulator executable hash. Verify source archive and local artifact hashes for each build.
+
+Other platforms and physical printer behavior remain unqualified. Simulation does not establish physical thermal, motion or electrical safety or production readiness. Browser selectors depend on the selected Mainsail version and layout. Run reviewed sources in trusted directories. The runner provides no sandbox for arbitrary candidate code.
 
 ## Integration quick start on Ubuntu x86_64
 
-The reference machine used Ubuntu 26.04, Python 3.14 and Docker Compose v2-compatible commands. This procedure targets a fresh workspace on that Linux architecture. A different clean host has yet to be qualified. The examples record a local binary and image that are **not distributed**. Build both and set your own three pins before checking prerequisites.
+The examples contain pins for a locally built simulator executable and runtime image. Build both locally and set the three local pins before running the prerequisite check.
 
-1. On an approved development host, provision the following packages. Use an existing Docker installation if present. For an Ubuntu-packaged engine the packages are `docker.io docker-compose-v2`. Alternatively follow [Docker's Ubuntu instructions](https://docs.docker.com/engine/install/ubuntu/) for Engine with the Compose plugin. Do not combine those distributions. No printer device or printer network is required.
+1. On an approved development host, provision the following packages. An existing Docker installation can be used if it includes Compose v2 and Buildx. For Ubuntu 24.04's distro-packaged engine, run `sudo apt install docker.io docker-compose-v2 docker-buildx`. If using Docker's own Ubuntu packages, follow its instructions for Engine and its Compose and Buildx plugins. Use a single packaging source. [Docker's Ubuntu installation instructions](https://docs.docker.com/engine/install/ubuntu/)
 
 ```bash
 sudo apt install bash ca-certificates coreutils curl git tar build-essential pkg-config \
   python3 python3-venv python3-dev libsdl2-dev libsdl2-net-dev libglm-dev libgl-dev
 ```
 
-2. Verify daemon access and Compose. The commands below assume direct access to the Docker socket on a dedicated host. If your policy uses sudo, prefix the manual Docker commands with `sudo -n`. The runner uses `sudo -n timeout -k 2 SECONDS docker ...` when the socket is not writable. Use only an existing approved policy that permits this route. Do not grant general sudo access to timeout. Allow at least 5 GiB of free space, 3 GiB of available RAM and room for the browser and build caches.
+2. Verify daemon access, Compose and Buildx before building the runtime image. The commands below assume direct access to the Docker socket on a dedicated host. If your policy uses sudo, prefix the manual Docker commands with `sudo -n`. The runner uses `sudo -n timeout -k 2 SECONDS docker ...` when the socket is not writable. Use only an existing approved policy that permits this route. Do not grant general sudo access to timeout. Allow at least 5 GiB of free space, 3 GiB of available RAM and room for the browser and build caches.
 
 ```bash
 docker version
 docker compose version
+docker buildx version
 ```
 
 3. From the repository root set up the Python environment, including PlatformIO. For a profile with the browser tier, install [Chromium and its system libraries](https://playwright.dev/python/docs/browsers) on a host approved for those packages.
@@ -90,6 +94,12 @@ RUN=runs/REPLACE_WITH_PRINTED_DIRECTORY
 cat "$RUN/evidence/report.md"
 ./chameleon stop --run "$RUN"
 ```
+
+### Dependency access on restrictive networks
+
+Installation and preparation require access to the Ubuntu package repositories, GitHub repository and source archive services, the public container registries named by the selected profile, PyPI and its distribution endpoints, PlatformIO's registry and official package mirrors, and the Rust services used to fetch the Cargo registry index and crate archives. Browser-enabled profiles also need Playwright's browser distribution endpoints. [GitHub network guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-githubs-ip-addresses) · [Playwright browser installation](https://playwright.dev/python/docs/browsers) · [PlatformIO package installation](https://docs.piolabs.com/reference/cli/pio-pkg/install) · [Cargo registry configuration](https://doc.rust-lang.org/cargo/reference/registry-index.html#index-configuration)
+
+GitHub and registries can resolve to changing public addresses, and download URLs can redirect to official package mirrors. Check the actual repository, archive and package download endpoints from the build environment. A successful request to a service's main site only verifies that site. Where outbound access is restricted, verify each required destination and redirect with the network administrator and allow only the access the selected workflow needs. Keep archive, package and image integrity checks enabled. Resolve DNS, TLS and download failures during preparation before evaluating firmware or candidate behavior.
 
 ## Configuration contract
 
